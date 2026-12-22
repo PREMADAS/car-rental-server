@@ -157,7 +157,7 @@ app.post('/login', async (req, res) => {
 
         res.cookie('token', token, cookieOptions);
 
-        res.send({ message: "Login successful", user: { name: user.name, email: user.email } });
+       res.send({ message: "Login successful", user: { name: user.name, email: user.email, role: user.role || "user" } });
     } catch (error) {
         res.status(500).send({ message: "Something went wrong" });
     }
@@ -198,9 +198,9 @@ app.post('/google-login', async (req, res) => {
         res.cookie('token', token, cookieOptions);
 
         res.send({
-            message: "Google login successful",
-            user: { name: user.name, email: user.email },
-        });
+           message: "Google login successful",
+           user: { name: user.name, email: user.email, role: user.role || "user" },
+       });
     } catch (error) {
         res.status(500).send({ message: "Something went wrong" });
     }

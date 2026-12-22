@@ -88,6 +88,18 @@ const verifyToken = (req, res, next) => {
         next();
     });
 };
+const verifyOwner = async (req, res, next) => {
+    try {
+        const user = await userCollection.findOne({ email: req.decoded.email });
+        if (!user || user.role !== "owner") {
+            return res.status(403).send({ message: "Owner access only" });
+        }
+        req.user = user;
+        next();
+    } catch (error) {
+        res.status(500).send({ message: "Something went wrong" });
+    }
+};
 
 
 app.get('/', (req, res) => {
@@ -108,7 +120,14 @@ app.post('/register', async (req, res) => {
         }
 
         const hashedPassword = await bcrypt.hash(password, 10);
-        const newUser = { name, email, photoURL, password: hashedPassword, createdAt: new Date() };
+        const newUser = {
+            name,
+            email,
+            photoURL,
+            password: hashedPassword,
+            role: "user",
+            createdAt: new Date()
+        };
         await userCollection.insertOne(newUser);
 
         res.status(201).send({ message: "User registered successfully" });
@@ -163,6 +182,7 @@ app.post('/google-login', async (req, res) => {
                 photoURL: picture,
                 password: null,
                 provider: "google",
+                role: "user",
                 createdAt: new Date(),
             };
             const result = await userCollection.insertOne(newUser);
@@ -307,6 +327,7 @@ app.get('/me', verifyToken, async (req, res) => {
         name: user.name,
         email: user.email,
         photoURL: user.photoURL,
+        role: user.role || "user",
     });
 });
 

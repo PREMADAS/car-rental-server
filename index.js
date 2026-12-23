@@ -224,15 +224,65 @@ app.get('/cars/:id', async (req, res) => {
     res.send(result);
 });
 
-app.post("/new", verifyToken, async (req, res) => {
+app.post("/new", verifyToken, verifyOwner, async (req, res) => {
     try {
-        const newCar = req.body;
-        newCar.email = req.decoded.email;
-        newCar.booking_count = 0;
+        const {
+            name,
+            pricePerDay,
+            carType,
+            image,
+            seatCapacity,
+            location,
+            description,
+            available
+        } = req.body;
+
+        // Validation
+        if (
+            !name ||
+            !pricePerDay ||
+            !carType ||
+            !image ||
+            !seatCapacity ||
+            !location ||
+            !description ||
+            !available
+        ) {
+            return res.status(400).send({
+                success: false,
+                message: "Please provide all required fields"
+            });
+        }
+
+        const newCar = {
+            name,
+            pricePerDay: Number(pricePerDay),
+            carType,
+            image,
+            seatCapacity: Number(seatCapacity),
+            location,
+            description,
+            available,
+            email: req.decoded.email,
+            booking_count: 0,
+            createdAt: new Date()
+        };
+
         const result = await addCarCollection.insertOne(newCar);
-        res.status(201).send(result);
+
+        res.status(201).send({
+            success: true,
+            message: "Car added successfully",
+            insertedId: result.insertedId
+        });
+
     } catch (error) {
-        res.status(500).send({ message: "Something went wrong" });
+        console.error("ADD CAR ERROR:", error);
+
+        res.status(500).send({
+            success: false,
+            message: error.message
+        });
     }
 });
 
@@ -364,30 +414,51 @@ app.get('/explore', async (req, res) => {
     }
 });
 
-app.post('/bookings', verifyToken, async (req, res) => {
+// Create a new booking
+app.post("/bookings", verifyToken, async (req, res) => {
     try {
         const booking = req.body;
 
         if (booking.userEmail && booking.userEmail !== req.decoded.email) {
-            return res.status(403).send({ message: "Forbidden access" });
+            return res.status(403).send({ message: "Unauthorized booking" });
         }
 
-        booking.userEmail = req.decoded.email;
-        booking.createdAt = new Date();
-        booking.status = "pending";
+        // Find the car in owner's added cars
+        let car = null;
 
-        const result = await bookingsCollection.insertOne(booking);
+        if (ObjectId.isValid(booking.carId)) {
+            car = await addCarCollection.findOne({
+                _id: new ObjectId(booking.carId)
+            });
+        }
 
-        if (booking.carId) {
+        const newBooking = {
+            ...booking,
+            userEmail: req.decoded.email,
+            ownerEmail: car?.email || null,
+            createdAt: new Date(),
+            status: "pending"
+        };
+
+        const result = await bookingsCollection.insertOne(newBooking);
+
+        // Update booking count if car exists in explore collection
+        if (ObjectId.isValid(booking.carId)) {
             await exploreCarCollection.updateOne(
                 { _id: new ObjectId(booking.carId) },
                 { $inc: { booking_count: 1 } }
             );
         }
 
-        res.send(result);
+        res.send({
+            success: true,
+            message: "Booking created successfully",
+            insertedId: result.insertedId
+        });
+
     } catch (error) {
-        res.status(500).send({ message: "Something went wrong" });
+        console.error("Booking error:", error);
+        res.status(500).send({ message: "Booking failed" });
     }
 });
 
@@ -400,6 +471,64 @@ app.get('/bookings', verifyToken, async (req, res) => {
     const query = { userEmail: email };
     const result = await bookingsCollection.find(query).toArray();
     res.send(result);
+});
+
+// Get all bookings for logged-in owner
+app.get("/owner/bookings", verifyToken, verifyOwner, async (req, res) => {
+    try {
+        const ownerEmail = req.decoded.email;
+
+        const bookings = await bookingsCollection
+            .find({ ownerEmail: ownerEmail })
+            .sort({ createdAt: -1 })
+            .toArray();
+
+        res.send(bookings);
+    } catch (error) {
+        console.error("Owner bookings error:", error);
+        res.status(500).send({ message: "Failed to fetch owner bookings" });
+    }
+});
+
+// Update booking status by owner
+app.patch("/owner/bookings/:id", verifyToken, verifyOwner, async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { status } = req.body;
+
+        if (!ObjectId.isValid(id)) {
+            return res.status(400).send({ message: "Invalid booking ID" });
+        }
+
+        if (!["confirmed", "cancelled"].includes(status)) {
+            return res.status(400).send({ message: "Invalid booking status" });
+        }
+
+        const result = await bookingsCollection.updateOne(
+            {
+                _id: new ObjectId(id),
+                ownerEmail: req.decoded.email
+            },
+            {
+                $set: { status: status }
+            }
+        );
+
+        if (result.matchedCount === 0) {
+            return res.status(404).send({
+                message: "Booking not found or unauthorized"
+            });
+        }
+
+        res.send({
+            success: true,
+            message: "Booking status updated"
+        });
+
+    } catch (error) {
+        console.error("Status update error:", error);
+        res.status(500).send({ message: "Failed to update booking" });
+    }
 });
 
 

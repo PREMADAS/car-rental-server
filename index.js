@@ -75,18 +75,42 @@ const cookieOptions = {
 };
 
 
-const verifyToken = (req, res, next) => {
-    const token = req.cookies?.token;
-    if (!token) {
-        return res.status(401).send({ message: "Unauthorized access" });
-    }
-    jwt.verify(token, process.env.JWT_SECRET, (err, decoded) => {
-        if (err) {
-            return res.status(401).send({ message: "Unauthorized access" });
+const verifyToken = async (req, res, next) => {
+    try {
+        const token = req.cookies?.token;
+
+        if (!token) {
+            return res.status(401).send({
+                message: "Unauthorized access"
+            });
         }
+
+        const decoded = jwt.verify(token, process.env.JWT_SECRET);
+
+        const user = await userCollection.findOne({
+            email: decoded.email
+        });
+
+        if (!user) {
+            return res.status(401).send({
+                message: "User not found"
+            });
+        }
+
+        if (user.isBlocked) {
+            return res.status(403).send({
+                message: "Your account has been blocked"
+            });
+        }
+
         req.decoded = decoded;
         next();
-    });
+
+    } catch (error) {
+        return res.status(401).send({
+            message: "Unauthorized access"
+        });
+    }
 };
 const verifyOwner = async (req, res, next) => {
     try {
@@ -100,6 +124,152 @@ const verifyOwner = async (req, res, next) => {
         res.status(500).send({ message: "Something went wrong" });
     }
 };
+
+const verifyAdmin = async (req, res, next) => {
+    try {
+        const user = await userCollection.findOne({
+            email: req.decoded.email
+        });
+
+        if (!user || user.role !== "admin") {
+            return res.status(403).send({
+                message: "Admin access only"
+            });
+        }
+
+        req.user = user;
+        next();
+
+    } catch (error) {
+        console.error("Admin verification error:", error);
+        res.status(500).send({
+            message: "Admin verification failed"
+        });
+    }
+};
+app.get("/admin/users", verifyToken, verifyAdmin, async (req, res) => {
+    try {
+        const users = await userCollection.find(
+            {},
+            {
+                projection: {
+                    password: 0
+                }
+            }
+        ).toArray();
+
+        res.send(users);
+
+    } catch (error) {
+        console.error("Fetch users error:", error);
+        res.status(500).send({
+            message: "Failed to fetch users"
+        });
+    }
+});
+
+app.patch("/admin/users/:id/role", verifyToken, verifyAdmin, async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { role } = req.body;
+
+        if (!ObjectId.isValid(id)) {
+            return res.status(400).send({
+                message: "Invalid user ID"
+            });
+        }
+
+        const allowedRoles = ["user", "owner", "admin"];
+
+        if (!allowedRoles.includes(role)) {
+            return res.status(400).send({
+                message: "Invalid role"
+            });
+        }
+
+        // Admin নিজের role পরিবর্তন করতে পারবে না
+        if (id === req.user._id.toString()) {
+            return res.status(403).send({
+                message: "You cannot change your own role"
+            });
+        }
+
+        const result = await userCollection.updateOne(
+            { _id: new ObjectId(id) },
+            { $set: { role: role } }
+        );
+
+        if (result.matchedCount === 0) {
+            return res.status(404).send({
+                message: "User not found"
+            });
+        }
+
+        res.send({
+            success: true,
+            message: "User role updated successfully"
+        });
+
+    } catch (error) {
+        console.error("Role update error:", error);
+        res.status(500).send({
+            message: "Failed to update role"
+        });
+    }
+});
+app.patch("/admin/users/:id/block", verifyToken, verifyAdmin, async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { isBlocked } = req.body;
+
+        if (!ObjectId.isValid(id)) {
+            return res.status(400).send({
+                message: "Invalid user ID"
+            });
+        }
+
+        if (typeof isBlocked !== "boolean") {
+            return res.status(400).send({
+                message: "Invalid block status"
+            });
+        }
+
+        // Admin নিজের account block করতে পারবে না
+        if (id === req.user._id.toString()) {
+            return res.status(403).send({
+                message: "You cannot block your own account"
+            });
+        }
+
+        const result = await userCollection.updateOne(
+            { _id: new ObjectId(id) },
+            {
+                $set: {
+                    isBlocked: isBlocked
+                }
+            }
+        );
+
+        if (result.matchedCount === 0) {
+            return res.status(404).send({
+                message: "User not found"
+            });
+        }
+
+        res.send({
+            success: true,
+            message: isBlocked
+                ? "User blocked successfully"
+                : "User unblocked successfully"
+        });
+
+    } catch (error) {
+        console.error("Block user error:", error);
+        res.status(500).send({
+            message: "Failed to update user status"
+        });
+    }
+});
 
 
 app.get('/', (req, res) => {
@@ -463,14 +633,22 @@ app.post("/bookings", verifyToken, async (req, res) => {
 });
 
 app.get('/bookings', verifyToken, async (req, res) => {
-    const email = req.query.email;
-    if (req.decoded.email !== email) {
-        return res.status(403).send({ message: "Forbidden access" });
-    }
+    try {
+        const email = req.decoded.email;
 
-    const query = { userEmail: email };
-    const result = await bookingsCollection.find(query).toArray();
-    res.send(result);
+        const query = { userEmail: email };
+        const result = await bookingsCollection.find(query).toArray();
+
+        res.send(result);
+
+    } catch (error) {
+        console.error("GET BOOKINGS ERROR:", error);
+
+        res.status(500).send({
+            message: "Failed to fetch bookings",
+            error: error.message
+        });
+    }
 });
 
 // Get all bookings for logged-in owner

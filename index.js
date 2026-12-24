@@ -313,14 +313,34 @@ app.post('/register', async (req, res) => {
 app.post('/login', async (req, res) => {
     try {
         const { email, password } = req.body;
-        const user = await userCollection.findOne({ email });
-        if (!user) {
-            return res.status(401).send({ message: "Invalid email or password" });
+
+        if (!email || !password) {
+            return res.status(400).send({
+                message: "Email and password are required"
+            });
         }
 
-        const isPasswordValid = await bcrypt.compare(password, user.password);
+        const user = await userCollection.findOne({ email });
+
+        if (!user) {
+            return res.status(401).send({
+                message: "Invalid email or password"
+            });
+        }
+
+        const isPasswordValid = await bcrypt.compare(
+            password,
+            user.password
+        );
+
         if (!isPasswordValid) {
-            return res.status(401).send({ message: "Invalid email or password" });
+            return res.status(401).send({
+                message: "Invalid email or password"
+            });
+        }
+
+        if (!process.env.JWT_SECRET) {
+            throw new Error("JWT_SECRET is missing");
         }
 
         const token = jwt.sign(
@@ -331,9 +351,21 @@ app.post('/login', async (req, res) => {
 
         res.cookie('token', token, cookieOptions);
 
-       res.send({ message: "Login successful", user: { name: user.name, email: user.email, role: user.role || "user" } });
+        res.status(200).send({
+            message: "Login successful",
+            user: {
+                name: user.name,
+                email: user.email,
+                role: user.role || "user"
+            }
+        });
+
     } catch (error) {
-        res.status(500).send({ message: "Something went wrong" });
+        console.error("LOGIN ERROR:", error);
+
+        res.status(500).send({
+            message: "Something went wrong"
+        });
     }
 });
 
@@ -821,107 +853,7 @@ app.post("/create-checkout-session", verifyToken, async (req, res) => {
     }
 });
 
-app.post("/verify-payment", verifyToken, async (req, res) => {
-    try {
-        const { sessionId } = req.body;
 
-        if (!sessionId) {
-            return res.status(400).send({
-                message: "Session ID is required"
-            });
-        }
-
-        // Retrieve payment session directly from Stripe
-        const session = await stripe.checkout.sessions.retrieve(sessionId);
-
-        // Check whether the session belongs to a valid booking
-        const bookingId = session.metadata?.bookingId;
-
-        if (!bookingId || !ObjectId.isValid(bookingId)) {
-            return res.status(400).send({
-                message: "Invalid booking information"
-            });
-        }
-
-        const booking = await bookingsCollection.findOne({
-            _id: new ObjectId(bookingId),
-            userEmail: req.decoded.email,
-            stripeSessionId: session.id
-        });
-
-        if (!booking) {
-            return res.status(404).send({
-                message: "Booking not found"
-            });
-        }
-
-        // Verify actual payment status and amount
-        if (
-            session.payment_status !== "paid" ||
-            session.mode !== "payment" ||
-            session.currency !== "usd" ||
-            session.amount_total !== Math.round(booking.totalPrice * 100)
-        ) {
-            return res.status(400).send({
-                message: "Payment has not been completed"
-            });
-        }
-
-        // Update booking only once
-        const result = await bookingsCollection.updateOne(
-            {
-                _id: booking._id,
-                stripeSessionId: session.id,
-                status: "pending",
-                paymentStatus: "pending"
-            },
-            {
-                $set: {
-                    status: "confirmed",
-                    paymentStatus: "paid",
-                    paymentIntentId:
-                        typeof session.payment_intent === "string"
-                            ? session.payment_intent
-                            : session.payment_intent?.id || null,
-                    paidAt: new Date()
-                }
-            }
-        );
-
-        // Support repeated verification requests
-        if (result.matchedCount === 0) {
-            const updatedBooking = await bookingsCollection.findOne({
-                _id: booking._id
-            });
-
-            if (
-                updatedBooking?.status === "confirmed" &&
-                updatedBooking?.paymentStatus === "paid"
-            ) {
-                return res.send({
-                    success: true,
-                    message: "Payment already verified"
-                });
-            }
-
-            return res.status(409).send({
-                message: "Booking could not be confirmed"
-            });
-        }
-
-        res.send({
-            success: true,
-            message: "Payment verified successfully"
-        });
-
-    } catch (error) {
-        console.error("Payment Verification Error:", error);
-
-        res.status(500).send({
-            message: "Payment verification failed"
-        });
-    }
-});
 
 
 

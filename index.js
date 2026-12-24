@@ -1,6 +1,7 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
+const Stripe = require("stripe");
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const cookieParser = require('cookie-parser');
@@ -30,6 +31,8 @@ app.use(cookieParser());
 
 const PORT = process.env.PORT || 5000;
 const uri = process.env.MONGODB_URI;
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
+ 
 
 // MongoDB Client Setup
 const client = new MongoClient(uri, {
@@ -70,8 +73,9 @@ app.use(async (req, res, next) => {
 const cookieOptions = {
     httpOnly: true,
     secure: true,
-    sameSite: 'lax',
+    sameSite: "none",
     maxAge: 7 * 24 * 60 * 60 * 1000,
+    path: "/",
 };
 
 
@@ -631,6 +635,295 @@ app.post("/bookings", verifyToken, async (req, res) => {
         res.status(500).send({ message: "Booking failed" });
     }
 });
+
+
+app.post("/create-checkout-session", verifyToken, async (req, res) => {
+    let bookingId = null;
+
+    try {
+        const { carId, startDate, endDate, driverNeeded, specialNote } = req.body;
+
+        // Validate car ID
+        if (!ObjectId.isValid(carId)) {
+            return res.status(400).send({
+                message: "Invalid car ID"
+            });
+        }
+
+        // Find car
+        const car = await exploreCarCollection.findOne({
+            _id: new ObjectId(carId)
+        });
+
+        if (!car) {
+            return res.status(404).send({
+                message: "Car not found"
+            });
+        }
+
+        // Validate date format
+        const isValidDate = (date) => {
+            if (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+                return false;
+            }
+
+            const parsed = new Date(`${date}T00:00:00.000Z`);
+
+            return (
+                Number.isFinite(parsed.getTime()) &&
+                parsed.toISOString().slice(0, 10) === date
+            );
+        };
+
+        const today = new Date().toISOString().slice(0, 10);
+
+        if (
+            !isValidDate(startDate) ||
+            !isValidDate(endDate) ||
+            startDate < today ||
+            endDate <= startDate
+        ) {
+            return res.status(400).send({
+                message: "Please select valid rental dates"
+            });
+        }
+
+        // Check date-based availability
+        // Pending bookings reserve dates for 30 minutes.
+        const pendingCutoff = new Date(Date.now() - 30 * 60 * 1000);
+
+        const overlappingBooking = await bookingsCollection.findOne({
+            carId: carId,
+
+            // End date is the return date.
+            // Another booking can start on the same return date.
+            startDate: { $lt: endDate },
+            endDate: { $gt: startDate },
+
+            $or: [
+                {
+                    status: "confirmed"
+                },
+                {
+                    status: "pending",
+                    createdAt: { $gte: pendingCutoff }
+                }
+            ]
+        });
+
+        if (overlappingBooking) {
+            return res.status(409).send({
+                message: "This car is already booked for the selected dates. Please choose different dates."
+            });
+        }
+
+        // Calculate rental price
+        const start = new Date(`${startDate}T00:00:00.000Z`).getTime();
+        const end = new Date(`${endDate}T00:00:00.000Z`).getTime();
+
+        const totalDays = Math.ceil((end - start) / 86400000);
+        const pricePerDay = Number(car.pricePerDay);
+
+        if (!Number.isFinite(pricePerDay) || pricePerDay <= 0) {
+            return res.status(400).send({
+                message: "Invalid car price"
+            });
+        }
+
+        const totalPrice = totalDays * pricePerDay;
+
+        // Create pending booking
+        const booking = {
+            carId,
+            carBrand: car.brand || car.name || "N/A",
+            carImage: car.imageUrl || car.image || "",
+            pricePerDay,
+            totalDays,
+            totalPrice,
+            startDate,
+            endDate,
+            userEmail: req.decoded.email,
+            driverNeeded: Boolean(driverNeeded),
+            specialNote: specialNote || "",
+            status: "pending",
+            paymentStatus: "pending",
+            createdAt: new Date()
+        };
+
+        const bookingResult = await bookingsCollection.insertOne(booking);
+        bookingId = bookingResult.insertedId;
+
+        // Create Stripe Checkout Session
+        const session = await stripe.checkout.sessions.create({
+           allowed_payment_method_types: ["card"],
+            mode: "payment",
+
+            // Checkout expires after 30 minutes
+            expires_at: Math.floor(Date.now() / 1000) + (30 * 60),
+
+            line_items: [
+                {
+                    price_data: {
+                        currency: "usd",
+                        product_data: {
+                            name: `${booking.carBrand} Rental`,
+                            description: `${totalDays} day(s) car rental`
+                        },
+                        unit_amount: Math.round(totalPrice * 100)
+                    },
+                    quantity: 1
+                }
+            ],
+
+            metadata: {
+                bookingId: bookingId.toString()
+            },
+
+            success_url: `${process.env.CLIENT_URL}/payment-success?session_id={CHECKOUT_SESSION_ID}`,
+
+            cancel_url: `${process.env.CLIENT_URL}/payment-cancel?bookingId=${bookingId}`
+        });
+
+        // Save Stripe session ID
+        await bookingsCollection.updateOne(
+            { _id: bookingId },
+            {
+                $set: {
+                    stripeSessionId: session.id
+                }
+            }
+        );
+
+        res.send({
+            success: true,
+            url: session.url
+        });
+
+    } catch (error) {
+        console.error("Stripe Checkout Error:", error);
+
+        // If checkout creation fails, release the pending reservation
+        if (bookingId) {
+            await bookingsCollection.updateOne(
+                { _id: bookingId },
+                {
+                    $set: {
+                        status: "cancelled",
+                        paymentStatus: "failed"
+                    }
+                }
+            );
+        }
+
+        res.status(500).send({
+            message: "Unable to create checkout session"
+        });
+    }
+});
+
+app.post("/verify-payment", verifyToken, async (req, res) => {
+    try {
+        const { sessionId } = req.body;
+
+        if (!sessionId) {
+            return res.status(400).send({
+                message: "Session ID is required"
+            });
+        }
+
+        // Retrieve payment session directly from Stripe
+        const session = await stripe.checkout.sessions.retrieve(sessionId);
+
+        // Check whether the session belongs to a valid booking
+        const bookingId = session.metadata?.bookingId;
+
+        if (!bookingId || !ObjectId.isValid(bookingId)) {
+            return res.status(400).send({
+                message: "Invalid booking information"
+            });
+        }
+
+        const booking = await bookingsCollection.findOne({
+            _id: new ObjectId(bookingId),
+            userEmail: req.decoded.email,
+            stripeSessionId: session.id
+        });
+
+        if (!booking) {
+            return res.status(404).send({
+                message: "Booking not found"
+            });
+        }
+
+        // Verify actual payment status and amount
+        if (
+            session.payment_status !== "paid" ||
+            session.mode !== "payment" ||
+            session.currency !== "usd" ||
+            session.amount_total !== Math.round(booking.totalPrice * 100)
+        ) {
+            return res.status(400).send({
+                message: "Payment has not been completed"
+            });
+        }
+
+        // Update booking only once
+        const result = await bookingsCollection.updateOne(
+            {
+                _id: booking._id,
+                stripeSessionId: session.id,
+                status: "pending",
+                paymentStatus: "pending"
+            },
+            {
+                $set: {
+                    status: "confirmed",
+                    paymentStatus: "paid",
+                    paymentIntentId:
+                        typeof session.payment_intent === "string"
+                            ? session.payment_intent
+                            : session.payment_intent?.id || null,
+                    paidAt: new Date()
+                }
+            }
+        );
+
+        // Support repeated verification requests
+        if (result.matchedCount === 0) {
+            const updatedBooking = await bookingsCollection.findOne({
+                _id: booking._id
+            });
+
+            if (
+                updatedBooking?.status === "confirmed" &&
+                updatedBooking?.paymentStatus === "paid"
+            ) {
+                return res.send({
+                    success: true,
+                    message: "Payment already verified"
+                });
+            }
+
+            return res.status(409).send({
+                message: "Booking could not be confirmed"
+            });
+        }
+
+        res.send({
+            success: true,
+            message: "Payment verified successfully"
+        });
+
+    } catch (error) {
+        console.error("Payment Verification Error:", error);
+
+        res.status(500).send({
+            message: "Payment verification failed"
+        });
+    }
+});
+
+
 
 app.get('/bookings', verifyToken, async (req, res) => {
     try {
